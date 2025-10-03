@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<title>DNA Helix — Unwrapped Fullscreen</title>
+<style>
+  html, body { margin:0; padding:0; background:#000; overflow:hidden; }
+  canvas { display:block; }
+  #controls {
+    position:fixed; left:10px; top:10px; z-index:10;
+    background:rgba(0,0,0,0.6); color:#fff; font:14px/1.4 system-ui, Arial, sans-serif;
+    padding:10px; border-radius:12px; min-width:260px;
+  }
+  #controls label { display:flex; justify-content:space-between; align-items:center; gap:8px; margin:6px 0; }
+  #controls input[type="number"], #controls input[type="range"], #controls select { width:130px; }
+  #hint { margin-top:8px; font-size:12px; opacity:.8; }
+  #warn { margin-top:6px; font-size:12px; color:#ffd870; opacity:.9; }
+  #err{position:fixed; right:10px; bottom:10px; z-index:20; display:none; max-width:42vw; background:rgba(255,0,0,0.1); color:#ffb3b3; border:1px solid #ff6b6b; padding:8px 10px; border-radius:10px; font:12px/1.4 system-ui, Arial, sans-serif;}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="err"></div>
+
+<div id="controls">
+  <div style="font-weight:700; margin-bottom:6px;">DNA Spiral 설정 (Unwrap)</div>
+  <label>
+    라인 개수
+    <input id="lines" type="number" min="50" max="3000" step="10" value="300" />
+  </label>
+  <label>
+    가로 스케일 (기존: 최대 반경)
+    <input id="radius" type="range" min="0.25" max="4" step="0.05" value="1.0" />
+  </label>
+  <label>
+    상승 속도
+    <input id="rise" type="range" min="0.2" max="5" step="0.1" value="1.5" />
+  </label>
+  <label>
+    회전 속도
+    <input id="spin" type="range" min="0.2" max="6" step="0.1" value="2.0" />
+  </label>
+  <label>
+    꼬임 주기(파장)
+    <input id="twist" type="range" min="80" max="1400" step="10" value="400" />
+  </label>
+  <button id="apply" style="margin-top:6px; width:100%;">적용</button>
+  <button id="start" style="margin-top:6px; width:100%;">시작 (Enter)</button>
+  <div id="hint">7개의 점을 찍은 후 Enter → 스파이럴 시작 · Space: 일시정지 · F1: 패널 숨김/표시 · R: 리셋 · E: 오류창 토글</div>
+  <div id="warn">원추를 펼친 버전입니다. 좌→우로 각도(θ)가 0→2π로 매핑됩니다.</div>
+</div>
+
+<script>
+'use strict';
+/***** Canvas *****/
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W = window.innerWidth, H = window.innerHeight;
+canvas.width = W; canvas.height = H;
+function resize(){ W = window.innerWidth; H = window.innerHeight; canvas.width=W; canvas.height=H; if(mode==='points') drawPoints(); }
+window.addEventListener('resize', resize);
+
+/***** State & UI *****/
+let paused=false, showPanel=true, mode='points';
+let points=[], labels=[], seeds=[];
+const CUSTOM_COLORS=[
+  '#32cd32','#00ff7f','#9acd32',
+  '#ffff00','#ffd700','#f0e68c',
+  '#9370db','#8a2be2','#ba55d3',
+  '#1e90ff','#87cefa',
+  '#ff6347','#ff4500'
+];
+const params={ lines:300, radius:1.0, rise:1.5, spin:2.0, twist:400 };
+let lines=[], colors=[];
+
+/***** RNG & seed helpers *****/
+function mulberry32(a){ return function(){ let t=a+=0x6D2B79F5; t=Math.imul(t^t>>>15,t|1); t^=t+Math.imul(t^t>>>7,t|61); return ((t^t>>>14)>>>0)/4294967296; } }
+async function hashTo32(str){
+  // Try secure SubtleCrypto, fallback to FNV-1a for file:// or older browsers
+  try{
+    if(typeof crypto!=='undefined' && crypto.subtle){
+      const enc=new TextEncoder();
+      const data=enc.encode(str);
+      const hash=await crypto.subtle.digest('SHA-256',data);
+      const h=new Uint8Array(hash);
+      return ((h[0]<<24)|(h[1]<<16)|(h[2]<<8)|h[3])>>>0;
+    }
+  }catch(e){ /* fall through to FNV-1a */ }
+  // FNV-1a 32-bit fallback
+  let h=0x811c9dc5;
+  for(let i=0;i<str.length;i++){ h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return h>>>0;
+}
+function randomLabel(){ const letters='ABCDEFGHIJKLMNOPQRSTUVWXYZ'; let s=''; for(let i=0;i<4;i++) s+=letters.charAt(Math.floor(Math.random()*letters.length)); for(let i=0;i<3;i++) s+=Math.floor(Math.random()*10); return s; }
+
+/***** Colors from seeds *****/
+function makePaletteFromSeeds(){
+  const mix = seeds.reduce((a,b)=>a^b,0) >>> 0;
+  const rng = mulberry32(mix || 0x12345678);
+  const arr=[]; for(let i=0;i<params.lines;i++) arr.push(CUSTOM_COLORS[Math.floor(rng()*CUSTOM_COLORS.length)]);
+  return arr;
+}
+
+/***** Lines init *****/
+function initLines(){
+  colors = makePaletteFromSeeds();
+  lines = [];
+  for(let i=0;i<params.lines;i++){
+    lines.push({ yOffset: Math.random()*H, phaseOffset: (i/params.lines)*Math.PI*2 });
+  }
+}
+
+/***** Point capture UI *****/
+canvas.addEventListener('mousedown', async (e)=>{
+  if(mode!=='points') return;
+  const rect=canvas.getBoundingClientRect();
+  const x=e.clientX-rect.left, y=e.clientY-rect.top;
+  if(points.length<7){
+    points.push({x,y});
+    const tag = randomLabel();
+    labels.push(tag);
+    // robust, deterministic seed based on label + quantized coords + index
+    const idx = labels.length-1;
+    const seed = await hashTo32(tag+":"+Math.round(x)+","+Math.round(y)+":"+idx);
+    seeds.push(seed>>>0);
+    drawPoints();
+  }
+});
+
+function drawPoints(){
+  ctx.clearRect(0,0,W,H); ctx.fillStyle='#000'; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#ffee66';
+  for(const p of points){ ctx.beginPath(); ctx.arc(p.x,p.y,6,0,Math.PI*2); ctx.fill(); }
+  if(points.length>1){
+    ctx.strokeStyle='#00ffcc'; ctx.lineWidth=2; ctx.beginPath();
+    ctx.moveTo(points[0].x,points[0].y);
+    for(let i=1;i<points.length;i++) ctx.lineTo(points[i].x,points[i].y);
+    if(points.length===7) ctx.lineTo(points[0].x,points[0].y);
+    ctx.stroke();
+  }
+}
+
+function tryStart(){
+  if(points.length >= 7){ mode='spiral'; initLines(); return true; }
+  const left = 7 - points.length;
+  const warn = document.getElementById('warn');
+  if(warn) warn.textContent = `점 ${left}개 더 찍어주세요 (총 7개 필요)`;
+  return false;
+}
+
+// Key handling
+window.addEventListener('keydown', (e)=>{
+  const isEnter = (e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter');
+  if(isEnter && mode==='points'){
+    tryStart();
+  }
+  if(e.code==='Space') { e.preventDefault(); paused=!paused; }
+  if(e.code==='F1'){
+    e.preventDefault();
+    const panel = document.getElementById('controls');
+    if(panel) { panel.style.display = (panel.style.display==='none') ? 'block' : 'none'; }
+  }
+  if(e.code==='KeyR'){
+    mode='points'; points.length=0; labels.length=0; seeds.length=0; drawPoints();
+    const warn = document.getElementById('warn'); if(warn) warn.textContent = '리셋 완료: 점 7개를 다시 찍어주세요.';
+  }
+  if(e.code==='KeyE'){
+    const box = document.getElementById('err'); if(box) box.style.display = (box.style.display==='none' || !box.style.display) ? 'block' : 'none';
+  }
+});
+
+document.getElementById('apply').onclick=()=>{
+  params.lines = parseInt(document.getElementById('lines').value)||300;
+  params.radius = parseFloat(document.getElementById('radius').value)||1.0; // acts as horizontal scale
+  params.rise   = parseFloat(document.getElementById('rise').value)||1.5;
+  params.spin   = parseFloat(document.getElementById('spin').value)||2.0;
+  params.twist  = parseFloat(document.getElementById('twist').value)||400;
+  if(mode==='spiral') initLines();
+};
+
+document.getElementById('start').onclick=()=>{ tryStart(); };
+
+/***** Unwrapped rendering *****/
+// We map angle θ \in [0, 2π) → x \in [0, W). As y increases, θ changes by (y/twist)*2π.
+// To avoid diagonal jumps when θ wraps, we split the polyline when Δx exceeds half the screen width.
+function thetaToX(theta){
+  const TWO_PI = Math.PI*2;
+  // normalize to [0, 2π)
+  theta = ((theta % TWO_PI) + TWO_PI) % TWO_PI;
+  return (theta / TWO_PI) * W * params.radius; // horizontal scale via "radius"
+}
+
+function render(t){
+  ctx.fillStyle='#000'; ctx.fillRect(0,0,W,H);
+  if(mode==='spiral'){
+    const TWO_PI=Math.PI*2;
+    const time=t*0.001; // seconds
+    const yStep = Math.max(6, Math.min(12, Math.floor(H/90)));
+    const spin  = params.spin;  // temporal twist
+    const rise  = params.rise;  // upward flow speed
+    const twist = Math.max(1, params.twist); // vertical wavelength in px per full rotation (2π)
+
+    ctx.lineWidth=1; ctx.lineCap='round'; ctx.lineJoin='round';
+
+    // compute tiling so lines cover width even when radius < 1
+    const tileW = Math.max(1, W * params.radius);
+    const tiles = Math.max(1, Math.ceil(W / tileW) + 1);
+
+    for(let i=0;i<lines.length;i++){
+      const L = lines[i];
+      const color = colors[i % colors.length];
+      let prevX=null; let started=false;
+      for(let y=H+yStep; y>=-yStep; y-=yStep){
+        const flow=(y + time*rise*120 + L.yOffset)%(H+yStep);
+        const yy = flow - yStep; // actual Y position after flow
+        const theta = (yy/twist)*TWO_PI + time*spin + L.phaseOffset; // angle along unwrapped helix
+        const baseX = thetaToX(theta);
+
+        for(let k=-tiles; k<=tiles; k++){
+          const xx = baseX + k*tileW;
+          if(xx < -W || xx > 2*W) continue; // skip far copies
+          if(!started){ ctx.strokeStyle=color; ctx.beginPath(); ctx.moveTo(xx,yy); started=true; prevX=xx; }
+          else {
+            if(Math.abs(xx - prevX) > (W*0.5)) { ctx.stroke(); ctx.beginPath(); ctx.strokeStyle=color; ctx.moveTo(xx,yy); }
+            else ctx.lineTo(xx,yy);
+            prevX=xx;
+          }
+        }
+      }
+      if(started) ctx.stroke();
+    }
+  } else if(mode==='points'){
+    drawPoints();
+  }
+}
+
+function showError(msg){
+  const el=document.getElementById('err'); if(!el) return;
+  el.textContent = `에러: ${msg}`; el.style.display='block';
+}
+function hideError(){ const el=document.getElementById('err'); if(!el) return; el.style.display='none'; }
+function safeRender(t){
+  try{ render(t); hideError(); }
+  catch(e){ console.error(e); showError(e && e.message ? e.message : String(e)); }
+}
+function loop(t){ if(!paused) safeRender(t); requestAnimationFrame(loop); }
+requestAnimationFrame(loop);
+
+/***** SELF TESTS *****/
+(async function runSelfTests(){
+  const results=[]; const log=(ok,msg)=>results.push((ok?"✅":"❌")+" "+msg);
+  try{
+    // 1) hashTo32 returns 32-bit number
+    const h = await hashTo32('test');
+    log(Number.isInteger(h) && h>=0 && h<=0xffffffff, 'hashTo32 returns a 32-bit integer');
+
+    // 2) thetaToX mapping sanity
+    const rSaved=params.radius; params.radius=1.0;
+    const x0=thetaToX(0), xPi=thetaToX(Math.PI), x2=thetaToX(Math.PI*2 - 1e-6);
+    log(x0 >= -1e-6, 'thetaToX(0) >= 0');
+    log(Math.abs(xPi - W/2) < W*0.05, 'thetaToX(π) ≈ W/2');
+    log(x2 <= W && x2 >= 0, 'thetaToX(2π) within [0, W]');
+    params.radius=rSaved;
+
+    // 3) palette length equals lines
+    const seedsSaved=seeds.slice();
+    seeds=[1,2,3];
+    params.lines=123;
+    const pal=makePaletteFromSeeds();
+    log(pal.length===params.lines, 'palette length equals params.lines');
+    seeds=seedsSaved;
+
+    // 4) tryStart behaves: with <7 points it should not start
+    const mSaved=mode; const pSaved=points.slice(); mode='points'; points.length=0;
+    const started1 = tryStart();
+    log(started1===false && mode==='points', 'tryStart does not start with <7 points');
+    // with 7 points, it should start
+    points=[{x:0,y:0},{x:1,y:1},{x:2,y:2},{x:3,y:3},{x:4,y:4},{x:5,y:5},{x:6,y:6}];
+    const started2 = tryStart();
+    log(started2===true && mode==='spiral', 'tryStart starts with 7 points');
+    // restore
+    mode=mSaved; points=pSaved; if(mode==='points') drawPoints();
+  }catch(err){ console.error('SelfTests Error', err); }
+  console.log('[SelfTests]', "\n"+results.join("\n"));
+})();
+</script>
+</body>
+</html>
